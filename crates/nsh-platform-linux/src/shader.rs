@@ -94,6 +94,15 @@ pub(crate) struct ShaderState {
     scheduled: Cell<bool>,
 }
 
+impl Drop for ShaderState {
+    fn drop(&mut self) {
+        if !wgpu_local_alive() {
+            std::mem::forget(std::mem::take(&mut self.view));
+            std::mem::forget(self.renderer.take());
+        }
+    }
+}
+
 impl ShaderState {
     fn role(&self) -> Option<ShaderRole> {
         self.view.layer().map(|l| l.role)
@@ -143,11 +152,54 @@ impl ShaderState {
 thread_local! {
     /// Shader views out of sight with a frame to render.
     static HIDDEN: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
+    /// Whether this thread has mounted a backdrop-reading shader (`Cell` has
+    /// no destructor, so checking it in [`ui_changed`] and [`set`] on plain or
+    /// fill-only views never registers [`BACKDROPS`] ahead of a host's own
+    /// thread local while [`TRACE`] is registered after it).
+    static HAS_BACKDROPS: Cell<bool> = const { Cell::new(false) };
     /// Shader views that read what is behind them, each once ([`set`]).
     static BACKDROPS: RefCell<Vec<glib::WeakRef<NshView>>> = RefCell::default();
     /// While a picture of what is behind a view is drawn: the view (none:
     /// all of it is drawn), and whether the drawing reached it.
     static TRACE: RefCell<Option<(Option<NshView>, bool)>> = const { RefCell::new(None) };
+    /// Whether this thread has opened wgpu (`Cell` has no destructor, so
+    /// checking it in [`wgpu_local_alive`] when a plain `Surface` drops never
+    /// registers [`WGPU_LOCAL`] ahead of a host's own thread local).
+    static WGPU_OPENED: Cell<bool> = const { Cell::new(false) };
+    /// Registered once a surface opens wgpu on this thread: in builds with
+    /// `debug_assertions`, `wgpu_core` initializes its `SNATCH_LOCK_TRACE`
+    /// (`LockTrace`) thread local on first GPU access (after an embedding
+    /// host's own thread local), so by the time an `AppView` kept in a host's
+    /// thread local drops at exit, `wgpu_core`'s local is already destroyed
+    /// and dropping wgpu buffers on this thread panics (this `LockTrace` abort
+    /// cannot happen in a release build); in all builds, dropping `Renderer`
+    /// or `GpuViews` during `exit()` also lets their worker threads free
+    /// `egl::Instance` while libEGL and Mesa run their exit handlers, so their
+    /// values are forgotten once [`WGPU_LOCAL`] is gone.
+    static WGPU_LOCAL: RefCell<Option<WgpuLocal>> = const { RefCell::new(None) };
+}
+
+struct WgpuLocal;
+
+impl Drop for WgpuLocal {
+    fn drop(&mut self) {}
+}
+
+/// Marks this thread as having opened wgpu so [`wgpu_local_alive`] tracks
+/// when thread-local destruction has passed `wgpu_core`'s own locals.
+pub(crate) fn note_wgpu_local() {
+    let _ = WGPU_OPENED.try_with(|opened| opened.set(true));
+    let _ = WGPU_LOCAL.try_with(|local| *local.borrow_mut() = Some(WgpuLocal));
+}
+
+/// False once this thread has opened wgpu and its locals are being destroyed
+/// past [`WGPU_LOCAL`].
+pub(crate) fn wgpu_local_alive() -> bool {
+    match WGPU_OPENED.try_with(Cell::get) {
+        Ok(false) => true,
+        Ok(true) => WGPU_LOCAL.try_with(|_| ()).is_ok(),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -244,13 +296,18 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         // Listed once while it reads what is behind it: the core sends the
         // layer again for every change of it, a uniform's included.
         let reads = shader.reads(ShaderInput::Backdrop);
-        BACKDROPS.with(|b| {
-            let mut b = b.borrow_mut();
-            b.retain(|w| w.upgrade().is_some_and(|v| v != target));
-            if reads {
-                b.push(target.downgrade());
-            }
-        });
+        if reads {
+            let _ = HAS_BACKDROPS.try_with(|has| has.set(true));
+        }
+        if reads || HAS_BACKDROPS.try_with(Cell::get).unwrap_or(false) {
+            let _ = BACKDROPS.try_with(|b| {
+                let mut b = b.borrow_mut();
+                b.retain(|w| w.upgrade().is_some_and(|v| v != target));
+                if reads {
+                    b.push(target.downgrade());
+                }
+            });
+        }
     }
     mark(&target);
     target.changed();
@@ -453,7 +510,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
         };
         if !shader.hidden {
             shader.hidden = true;
-            HIDDEN.with(|h| h.borrow_mut().push(view.downgrade()));
+            let _ = HIDDEN.try_with(|h| h.borrow_mut().push(view.downgrade()));
         }
         return false;
     }
@@ -513,7 +570,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
 
 /// Starts the shader views that came into sight (every frame, after layout).
 pub(crate) fn reveal() {
-    let shown: Vec<NshView> = HIDDEN.with(|h| {
+    let Ok(shown) = HIDDEN.try_with(|h| {
         let mut shown = Vec::new();
         h.borrow_mut().retain(|weak| {
             let Some(view) = weak.upgrade() else {
@@ -526,7 +583,9 @@ pub(crate) fn reveal() {
             false
         });
         shown
-    });
+    }) else {
+        return;
+    };
     for view in shown {
         if let Some(s) = view.state_mut().shader.as_mut() {
             s.hidden = false;
@@ -817,10 +876,16 @@ pub(crate) fn input_changed(view: &NshView) {
 /// passes over: of a frame's changes behind a reader, only the first is
 /// ordered against it.
 pub(crate) fn ui_changed(changed: &NshView) {
-    if BACKDROPS.with_borrow(Vec::is_empty) || tracing() {
+    if !HAS_BACKDROPS.try_with(Cell::get).unwrap_or(false)
+        || !wgpu_local_alive()
+        || BACKDROPS
+            .try_with(|b| b.borrow().is_empty())
+            .unwrap_or(true)
+        || tracing()
+    {
         return;
     }
-    let unmarked: Vec<NshView> = BACKDROPS.with(|b| {
+    let Ok(unmarked) = BACKDROPS.try_with(|b| {
         let mut unmarked = Vec::new();
         b.borrow_mut().retain(|w| {
             let Some(view) = w.upgrade() else {
@@ -843,7 +908,9 @@ pub(crate) fn ui_changed(changed: &NshView) {
             reads
         });
         unmarked
-    });
+    }) else {
+        return;
+    };
     for view in unmarked {
         if behind(changed.upcast_ref(), view.upcast_ref()) {
             mark(&view);
@@ -929,28 +996,32 @@ fn mark(view: &NshView) {
 
 /// True while a picture of what is behind a view is drawn.
 pub(crate) fn tracing() -> bool {
-    TRACE.with(|t| t.borrow().is_some())
+    TRACE.try_with(|t| t.borrow().is_some()).unwrap_or(false)
 }
 
 /// True while a picture of what is behind a view is drawn and the drawing
 /// reached it: what follows is above it.
 pub(crate) fn past() -> bool {
-    TRACE.with(|t| t.borrow().as_ref().is_some_and(|(_, reached)| *reached))
+    TRACE
+        .try_with(|t| t.borrow().as_ref().is_some_and(|(_, reached)| *reached))
+        .unwrap_or(false)
 }
 
 /// True when `view` is left out of the picture being drawn: it is the view
 /// the picture is behind, or above it.
 pub(crate) fn skipped(view: &NshView) -> bool {
-    TRACE.with(|t| {
-        let mut t = t.borrow_mut();
-        let Some((of, reached)) = t.as_mut() else {
-            return false;
-        };
-        if !*reached && of.as_ref() == Some(view) {
-            *reached = true;
-        }
-        *reached
-    })
+    TRACE
+        .try_with(|t| {
+            let mut t = t.borrow_mut();
+            let Some((of, reached)) = t.as_mut() else {
+                return false;
+            };
+            if !*reached && of.as_ref() == Some(view) {
+                *reached = true;
+            }
+            *reached
+        })
+        .unwrap_or(false)
 }
 
 /// Takes the picture of what is behind `view` once the frame being painted
@@ -1125,10 +1196,19 @@ pub(crate) fn nav_picture(
 /// come back from the GPU a frame or two after they are asked for; the last
 /// one shows meanwhile, the side it starts from before the first.
 pub(crate) struct NavPainter {
-    renderer: Rc<Renderer>,
+    renderer: Option<Rc<Renderer>>,
     view: ShaderView,
     size: Size<Points>,
     texture: gdk::MemoryTexture,
+}
+
+impl Drop for NavPainter {
+    fn drop(&mut self) {
+        if !wgpu_local_alive() {
+            std::mem::forget(std::mem::take(&mut self.view));
+            std::mem::forget(self.renderer.take());
+        }
+    }
 }
 
 impl NavPainter {
@@ -1156,7 +1236,7 @@ impl NavPainter {
         }
         let first = if reverse { to } else { from };
         let mut painter = Self {
-            renderer,
+            renderer: Some(renderer),
             view,
             size,
             texture: texture(
@@ -1172,8 +1252,11 @@ impl NavPainter {
     }
 
     fn input(&mut self, input: ShaderInput, pixels: &Pixels) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
         self.view.set_input(
-            &self.renderer,
+            renderer,
             input,
             Some((&pixels.rgba, pixels.width, pixels.height, pixels.width * 4)),
         );
@@ -1182,7 +1265,9 @@ impl NavPainter {
     /// The transition as it is now, at `widget`'s scale.
     pub(crate) fn node(&mut self, widget: &impl IsA<gtk::Widget>) -> gsk::RenderNode {
         self.view.set_size(self.size, scale_of(widget));
-        if self.view.render(&self.renderer, Instant::now()) {
+        if let Some(renderer) = self.renderer.as_ref()
+            && self.view.render(renderer, Instant::now())
+        {
             let f = self.view.frame();
             if f.width > 0 && f.height > 0 {
                 self.texture = texture(f.width, f.height, &f.pixels, f.stride as usize);
@@ -1745,5 +1830,61 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn dropping_a_shader_state_as_its_thread_ends_does_not_panic() {
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<ShaderState>> = const { RefCell::new(None) };
+            }
+            // Registered before wgpu's `LockTrace` and `WGPU_LOCAL`, so destroyed after them.
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            let Some(renderer) = Renderer::new(nsh_engine::shader::PixelFormat::Rgba) else {
+                return;
+            };
+            note_wgpu_local();
+            let renderer = Rc::new(renderer);
+            let mut view = ShaderView::default();
+            view.set_layer(Some(layer(ShaderRole::Fill)));
+            view.set_size(size(Points(32.0), Points(32.0)), 1.0);
+            let _ = renderer.wait_for_pipelines(Duration::from_secs(2));
+            let _ = view.render(&renderer, Instant::now());
+            let mut state = ShaderState::default();
+            state.renderer = Some(renderer);
+            state.view = view;
+            LATE.set(Some(state));
+        })
+        .join()
+        .expect("thread exited cleanly without wgpu TLS drop panic");
+    }
+
+    #[test]
+    fn checking_wgpu_local_before_host_local_does_not_register_sentinel_early() {
+        std::thread::spawn(|| {
+            thread_local! {
+                static LATE: RefCell<Option<ShaderState>> = const { RefCell::new(None) };
+            }
+            // Matches a plain `Surface::drop` running before the host first
+            // touches its own thread local.
+            assert!(wgpu_local_alive());
+            LATE.with_borrow(|late| assert!(late.is_none()));
+            let Some(renderer) = Renderer::new(nsh_engine::shader::PixelFormat::Rgba) else {
+                return;
+            };
+            note_wgpu_local();
+            let renderer = Rc::new(renderer);
+            let mut view = ShaderView::default();
+            view.set_layer(Some(layer(ShaderRole::Fill)));
+            view.set_size(size(Points(32.0), Points(32.0)), 1.0);
+            let _ = renderer.wait_for_pipelines(Duration::from_secs(2));
+            let _ = view.render(&renderer, Instant::now());
+            let mut state = ShaderState::default();
+            state.renderer = Some(renderer);
+            state.view = view;
+            LATE.set(Some(state));
+        })
+        .join()
+        .expect("early wgpu_local_alive check did not register WGPU_LOCAL ahead of LATE");
     }
 }
